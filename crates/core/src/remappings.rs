@@ -5,16 +5,15 @@ use crate::{
     lock::{LockEntry, read_lockfile},
     utils::path_matches,
 };
-use derive_more::derive::From;
 use log::{debug, info};
 use path_slash::PathExt as _;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use toml_edit::{Array, DocumentMut, value};
 
@@ -233,10 +232,17 @@ fn generate_remappings(
                 debug!(dep:% = remove_dep; "trying to remove dependency from remappings");
                 // only keep items not matching the dependency to remove
                 if let Ok(remove_og) = get_install_dir_relative(remove_dep, paths, &locked) {
+                    // compare the install directories component-wise: a string prefix
+                    // match would also drop another version's remapping (e.g. removing
+                    // `lib1-1.0.0` would drop `lib1-1.0.0-rc.1`'s remapping)
+                    let remove_install_dir = PathBuf::from(&remove_og);
+                    let n_components = install_dir_component_count(paths);
                     for (existing_remapped, existing_og) in existing_remappings {
                         // TODO: make the detection smarter, and match on any path where the version
                         // is semver-compatible too.
-                        if !existing_og.trim_end_matches('/').starts_with(&remove_og) {
+                        let existing_install_dir: PathBuf =
+                            PathBuf::from(existing_og).components().take(n_components).collect();
+                        if existing_install_dir != remove_install_dir {
                             new_remappings.push(format!("{existing_remapped}={existing_og}"));
                         } else {
                             debug!(dep:% = remove_dep; "found existing remapping corresponding to dependency to remove");
@@ -253,8 +259,8 @@ fn generate_remappings(
                 debug!(dep:% = add_dep; "adding remapping for dependency if necessary");
                 // we only add the remapping if it's not already existing, otherwise we keep the old
                 // remapping
-                let add_dep_remapped = format_remap_name(soldeer_config, add_dep);
-                let add_dep_og = get_install_dir_relative(add_dep, paths, &locked)?;
+                let add_remapping = remapping_for_dep(add_dep, paths, soldeer_config, &locked)?;
+                let add_dep_og = add_remapping.install_dir.clone();
                 let mut found = false; // whether a remapping existed for that dep already
                 let n_components = install_dir_component_count(paths);
                 for (existing_remapped, existing_og) in existing_remappings {
@@ -270,7 +276,7 @@ fn generate_remappings(
                 }
                 if !found {
                     debug!(dep:% = add_dep; "remapping not found, adding it");
-                    new_remappings.push(format!("{add_dep_remapped}={add_dep_og}/"));
+                    new_remappings.push(add_remapping.remapping_string);
                 }
             }
             RemappingsAction::Update => {
@@ -289,7 +295,7 @@ fn generate_remappings(
                         new_remappings_info.into_iter().map(|i| i.remapping_string).collect();
                 } else {
                     let mut existing_remappings = Vec::from(existing_remappings);
-                    for RemappingInfo { remapping_string: item, dependency: dep } in
+                    for RemappingInfo { remapping_string: item, dependency: dep, install_dir } in
                         new_remappings_info
                     {
                         debug!(dep:% = dep; "trying to find a matching existing remapping for config item");
@@ -311,13 +317,40 @@ fn generate_remappings(
                                     .components()
                                     .take(n_components)
                                     .collect();
-                                let existing_og_updated = existing_og.replace(
-                                    path.to_slash_lossy().as_ref(),
-                                    item_og.trim_end_matches('/'),
-                                );
-                                debug!(new_path = existing_og_updated; "updated remapping path");
-                                new_remappings
-                                    .push(format!("{existing_remapped}={existing_og_updated}"));
+                                // The part of the existing remapping below the install
+                                // directory, if any, is a source directory suffix
+                                // (e.g. `src/`). With source directory inference enabled,
+                                // a suffix whose directory no longer exists in the newly
+                                // installed version is stale: drop it and use the freshly
+                                // inferred remapping instead, so `foo-1.0.0/src/` does not
+                                // become a broken `foo-1.1.0/src/`. Any other existing
+                                // suffix is preserved verbatim, including a suffix the
+                                // user removed by hand (inference is not permanent).
+                                let existing_suffix: PathBuf = PathBuf::from(existing_og)
+                                    .components()
+                                    .skip(n_components)
+                                    .collect();
+                                let suffix_stale =
+                                    soldeer_config.remappings_infer_source_dir
+                                        && !existing_suffix.as_os_str().is_empty()
+                                        && !paths
+                                            .root
+                                            .join(&install_dir)
+                                            .join(&existing_suffix)
+                                            .is_dir();
+                                if suffix_stale {
+                                    debug!(path = existing_og; "existing source directory suffix is stale, using the freshly inferred remapping");
+                                    new_remappings
+                                        .push(format!("{existing_remapped}={item_og}"));
+                                } else {
+                                    let existing_og_updated = existing_og.replace(
+                                        path.to_slash_lossy().as_ref(),
+                                        install_dir.as_str(),
+                                    );
+                                    debug!(new_path = existing_og_updated; "updated remapping path");
+                                    new_remappings
+                                        .push(format!("{existing_remapped}={existing_og_updated}"));
+                                }
                                 found = true;
                                 // we remove this item from the existing remappings list as it's
                                 // been processed
@@ -346,17 +379,21 @@ fn generate_remappings(
     Ok(new_remappings)
 }
 
-#[derive(Debug, Clone, From)]
+#[derive(Debug, Clone)]
 struct RemappingInfo {
     remapping_string: String,
     dependency: Dependency,
+    /// Path of the dependency's install directory, relative to the project root, without a
+    /// source directory suffix or trailing slash.
+    install_dir: String,
 }
 
 /// Generate remappings from the dependencies list.
 ///
 /// The remappings are generated in the form `alias/=path/`, where `alias` is the dependency name
 /// with an optional prefix and version requirement suffix, and `path` is the relative path to the
-/// dependency folder.
+/// dependency folder. With `remappings_infer_source_dir` enabled, `path` additionally includes
+/// the detected source directory, like `forge remappings` does.
 fn remappings_from_deps(
     dependencies: &[Dependency],
     paths: &Paths,
@@ -365,12 +402,181 @@ fn remappings_from_deps(
 ) -> Result<Vec<RemappingInfo>> {
     dependencies
         .par_iter()
-        .map(|dependency| {
-            let dependency_name_formatted = format_remap_name(soldeer_config, dependency); // contains trailing slash
-            let relative_path = get_install_dir_relative(dependency, paths, locked)?;
-            Ok((format!("{dependency_name_formatted}={relative_path}/"), dependency.clone()).into())
-        })
+        .map(|dependency| remapping_for_dep(dependency, paths, soldeer_config, locked))
         .collect::<Result<Vec<RemappingInfo>>>()
+}
+
+/// Build the remapping for a single dependency.
+///
+/// With `remappings_infer_source_dir` enabled, the detected source directory is appended to the
+/// install directory, like `forge remappings` does; otherwise the remapping points at the
+/// install directory itself. This is the single shared generation path for the Add branch and
+/// [`remappings_from_deps`], so both always produce the same shape.
+fn remapping_for_dep(
+    dependency: &Dependency,
+    paths: &Paths,
+    soldeer_config: &SoldeerConfig,
+    locked: &HashMap<String, LockEntry>,
+) -> Result<RemappingInfo> {
+    let dependency_name_formatted = format_remap_name(soldeer_config, dependency); // contains trailing slash
+    let relative_path = get_install_dir_relative(dependency, paths, locked)?;
+    let mut target = relative_path.clone();
+    if soldeer_config.remappings_infer_source_dir {
+        let install_dir = paths.root.join(&relative_path);
+        if let Some(suffix) = infer_source_dir_suffix(&install_dir) {
+            target = format!("{relative_path}/{}", suffix.to_slash_lossy());
+        }
+    }
+    Ok(RemappingInfo {
+        remapping_string: format!("{dependency_name_formatted}={target}/"),
+        dependency: dependency.clone(),
+        install_dir: relative_path,
+    })
+}
+
+/// Directory names that open a new remapping window (vendored dependencies).
+///
+/// A `.sol` file found below one of these directories belongs to a nested dependency, not to the
+/// package itself, so it must not qualify the package's own source directory (Forge's
+/// `lib`/`node_modules` barriers).
+const REMAPPING_WINDOW_BARRIERS: [&str; 2] = ["lib", "node_modules"];
+
+/// Directory names that are never scanned for source files (Forge's `no_recurse`).
+const NO_RECURSE_DIRS: [&str; 3] = ["test", "tests", "demo"];
+
+/// Infer the source directory suffix for a dependency's install directory, like `forge
+/// remappings` does.
+///
+/// Returns the path of the source directory relative to `install_dir` (`src`, `contracts`,
+/// `contracts/src`, …), or `None` if the remapping should point at the install directory
+/// itself.
+///
+/// This is a port of Forge's candidate detection (`Remapping::find_many` in foundry-core): a
+/// directory directly containing a `.sol` file is a candidate; a single `src` candidate wins,
+/// multiple candidates merge up to their common directory; a merged source ending in
+/// `contracts` or `contracts/src` more than one level below the install directory collapses
+/// to the install directory itself, because the canonical import path already contains it
+/// (the `@chainlink/contracts` case: `contracts/src/v0.8/...`).
+///
+/// Directories below a `lib`/`node_modules` barrier belong to vendored dependencies and never
+/// qualify the top-level suffix. `test`/`tests`/`demo` directories and hidden entries are
+/// skipped, symlinks are followed with cycle protection, and directory entries are visited in
+/// sorted order so the result is deterministic.
+pub fn infer_source_dir_suffix(install_dir: &Path) -> Option<PathBuf> {
+    let candidates = collect_source_candidates(install_dir);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut common: Option<PathBuf> = None;
+    for candidate in &candidates {
+        common = Some(match &common {
+            None => candidate.clone(),
+            Some(current) => common_path_prefix(current, candidate),
+        });
+    }
+    let common = common?;
+    if common.as_os_str().is_empty() {
+        return None;
+    }
+    let components: Vec<String> = common
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    // A source directory ending in `contracts` or `contracts/src` more than one level below
+    // the install directory collapses to the install directory itself: the canonical import
+    // path already contains it.
+    if components.len() > 2 {
+        let ends_in_contracts = components.last().is_some_and(|c| c == "contracts");
+        let ends_in_contracts_src = components.len() >= 2 &&
+            components[components.len() - 2] == "contracts" &&
+            components[components.len() - 1] == "src";
+        let starts_with_contracts_src = components[0] == "contracts" && components[1] == "src";
+        if ends_in_contracts || ends_in_contracts_src || starts_with_contracts_src {
+            return None;
+        }
+    }
+    Some(common)
+}
+
+/// Collect the directories directly containing a `.sol` file below `install_dir`, as paths
+/// relative to `install_dir`.
+fn collect_source_candidates(install_dir: &Path) -> Vec<PathBuf> {
+    let Ok(root) = fs::canonicalize(install_dir) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !visited.insert(canonical_dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut has_sol = false;
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let is_file = file_type.is_file() || file_type.is_symlink() && entry.path().is_file();
+            if is_file &&
+                entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sol"))
+            {
+                has_sol = true;
+            }
+        }
+        if has_sol {
+            let relative =
+                dir.strip_prefix(&root).map(|path| path.to_path_buf()).unwrap_or_default();
+            candidates.push(relative);
+        }
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if NO_RECURSE_DIRS.contains(&lower.as_str()) ||
+                REMAPPING_WINDOW_BARRIERS.contains(&lower.as_str())
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            // only follow symlinks that stay inside the install directory
+            if let Ok(canonical) = fs::canonicalize(&path) &&
+                !canonical.starts_with(&root)
+            {
+                continue;
+            }
+            stack.push(path);
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+/// Longest common path prefix of two relative paths.
+fn common_path_prefix(first: &Path, second: &Path) -> PathBuf {
+    first
+        .components()
+        .zip(second.components())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect()
 }
 
 /// Map each dependency name found in the lockfile to its entry.
@@ -657,6 +863,133 @@ rev = "78c2f6a1a54db26bab6c3f501854a1564eb3707f"
         assert_eq!(res, "dep1-1.0.0/");
     }
 
+    fn write_file(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_forge_std() {
+        let dir = testdir!();
+        let install_dir = dir.join("forge-std-1.9.4");
+        write_file(&install_dir.join("src").join("Script.sol"), "pragma solidity ^0.8.0;");
+        write_file(&install_dir.join("src").join("Test.sol"), "pragma solidity ^0.8.0;");
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("src")));
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_openzeppelin() {
+        let dir = testdir!();
+        let install_dir = dir.join("openzeppelin-5.0.2");
+        write_file(
+            &install_dir.join("contracts").join("token").join("ERC20").join("ERC20.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_file(
+            &install_dir.join("contracts").join("utils").join("Address.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("contracts")));
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_flat() {
+        let dir = testdir!();
+        let install_dir = dir.join("flat-1.0.0");
+        write_file(&install_dir.join("Flat.sol"), "pragma solidity ^0.8.0;");
+        assert_eq!(infer_source_dir_suffix(&install_dir), None);
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_chainlink() {
+        let dir = testdir!();
+        let install_dir = dir.join("chainlink-1.0.0");
+        write_file(
+            &install_dir.join("contracts").join("src").join("v0.8").join("LinkToken.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        // imports already contain `contracts/src/`, so the remapping points at the root
+        assert_eq!(infer_source_dir_suffix(&install_dir), None);
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_monorepo() {
+        let dir = testdir!();
+        let install_dir = dir.join("monorepo-1.0.0");
+        write_file(
+            &install_dir.join("contracts").join("src").join("MyContract.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("contracts/src")));
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_no_sol() {
+        let dir = testdir!();
+        let install_dir = dir.join("js-1.0.0");
+        // a `src/` folder without any `.sol` file is not a source directory
+        write_file(&install_dir.join("src").join("index.js"), "module.exports = {};");
+        assert_eq!(infer_source_dir_suffix(&install_dir), None);
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_test_only() {
+        let dir = testdir!();
+        let install_dir = dir.join("pkg-1.0.0");
+        write_file(&install_dir.join("test").join("MyTest.t.sol"), "pragma solidity ^0.8.0;");
+        write_file(&install_dir.join("tests").join("Other.t.sol"), "pragma solidity ^0.8.0;");
+        write_file(&install_dir.join("demo").join("Demo.sol"), "pragma solidity ^0.8.0;");
+        write_file(&install_dir.join(".hidden").join("Hidden.sol"), "pragma solidity ^0.8.0;");
+        assert_eq!(infer_source_dir_suffix(&install_dir), None);
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_capitalised_src() {
+        let dir = testdir!();
+        let install_dir = dir.join("pkg-1.0.0");
+        write_file(&install_dir.join("Src").join("MyContract.sol"), "pragma solidity ^0.8.0;");
+        // case-insensitive match, but the on-disk name is emitted
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("Src")));
+    }
+
+    #[test]
+    fn test_infer_source_dir_suffix_vendored_lib_ignored() {
+        let dir = testdir!();
+        let install_dir = dir.join("pkg-1.0.0");
+        write_file(
+            &install_dir.join("lib").join("nested").join("src").join("Nested.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        // only a vendored dependency has sources: no top-level suffix
+        assert_eq!(infer_source_dir_suffix(&install_dir), None);
+        // with a top-level src/ as well, the vendored dep does not change it
+        write_file(&install_dir.join("src").join("MyContract.sol"), "pragma solidity ^0.8.0;");
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("src")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_infer_source_dir_suffix_symlink_loop() {
+        use std::os::unix::fs::symlink;
+        let dir = testdir!();
+        let install_dir = dir.join("pkg-1.0.0");
+        write_file(&install_dir.join("src").join("MyContract.sol"), "pragma solidity ^0.8.0;");
+        // a symlink inside src/ pointing back at the install root must not loop
+        symlink(&install_dir, install_dir.join("src").join("loop")).unwrap();
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("src")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_infer_source_dir_suffix_symlinked_src() {
+        use std::os::unix::fs::symlink;
+        let dir = testdir!();
+        let install_dir = dir.join("pkg-1.0.0");
+        write_file(&install_dir.join("real-src").join("MyContract.sol"), "pragma solidity ^0.8.0;");
+        symlink(install_dir.join("real-src"), install_dir.join("src")).unwrap();
+        assert_eq!(infer_source_dir_suffix(&install_dir), Some(PathBuf::from("src")));
+    }
+
     #[test]
     fn test_remappings_from_deps() {
         let dir = testdir!();
@@ -821,6 +1154,177 @@ lib2 = "2.0.0"
                 "lib3/=dependencies/lib3/"
             ]
         );
+    }
+
+    #[test]
+    fn test_generate_remappings_add_infers_source_dir() {
+        let dir = testdir!();
+        fs::write(dir.join("soldeer.toml"), "[dependencies]\n").unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        write_file(
+            &paths.dependencies.join("lib1-1.0.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_lock(&paths, &[("lib1", "1.0.0")]);
+        let existing_deps = vec![];
+        let dep = HttpDependency::builder().name("lib1").version_req("1.0.0").build().into();
+        // flag on: the detected source directory is appended
+        let config = SoldeerConfig { remappings_infer_source_dir: true, ..Default::default() };
+        let res = generate_remappings(&RemappingsAction::Add(dep), &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0/=dependencies/lib1-1.0.0/src/"]);
+
+        // flag off (default): byte-identical to today
+        let dep = HttpDependency::builder().name("lib1").version_req("1.0.0").build().into();
+        let res = generate_remappings(
+            &RemappingsAction::Add(dep),
+            &paths,
+            &SoldeerConfig::default(),
+            &existing_deps,
+        );
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0/=dependencies/lib1-1.0.0/"]);
+    }
+
+    #[test]
+    fn test_generate_remappings_update_keeps_user_removed_source_suffix() {
+        let dir = testdir!();
+        let contents = r#"[dependencies]
+lib1 = "1.0.0"
+"#;
+        fs::write(dir.join("soldeer.toml"), contents).unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        write_file(
+            &paths.dependencies.join("lib1-1.0.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_lock(&paths, &[("lib1", "1.0.0")]);
+        let config = SoldeerConfig { remappings_infer_source_dir: true, ..Default::default() };
+        // the user removed the inferred suffix by hand: it must never come back
+        let existing_deps = vec![("lib1-1.0.0/", "dependencies/lib1-1.0.0/")];
+        let res = generate_remappings(&RemappingsAction::Update, &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0/=dependencies/lib1-1.0.0/"]);
+    }
+
+    #[test]
+    fn test_generate_remappings_update_keeps_valid_source_suffix() {
+        let dir = testdir!();
+        let contents = r#"[dependencies]
+lib1 = "^1.0.0"
+"#;
+        fs::write(dir.join("soldeer.toml"), contents).unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        write_file(
+            &paths.dependencies.join("lib1-1.0.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_file(
+            &paths.dependencies.join("lib1-1.2.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_lock(&paths, &[("lib1", "1.2.0")]);
+        let config = SoldeerConfig { remappings_infer_source_dir: true, ..Default::default() };
+        // the new version still has src/: the existing suffix is kept
+        let existing_deps = vec![("lib1-1.0.0/", "dependencies/lib1-1.0.0/src/")];
+        let res = generate_remappings(&RemappingsAction::Update, &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0/=dependencies/lib1-1.2.0/src/"]);
+    }
+
+    #[test]
+    fn test_generate_remappings_update_drops_stale_source_suffix() {
+        let dir = testdir!();
+        let contents = r#"[dependencies]
+lib1 = "^1.0.0"
+"#;
+        fs::write(dir.join("soldeer.toml"), contents).unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        write_file(
+            &paths.dependencies.join("lib1-1.0.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        // the new version moved its sources from src/ to contracts/
+        write_file(
+            &paths.dependencies.join("lib1-1.2.0").join("contracts").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_lock(&paths, &[("lib1", "1.2.0")]);
+        let config = SoldeerConfig { remappings_infer_source_dir: true, ..Default::default() };
+        let existing_deps = vec![("lib1-1.0.0/", "dependencies/lib1-1.0.0/src/")];
+        let res = generate_remappings(&RemappingsAction::Update, &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0/=dependencies/lib1-1.2.0/contracts/"]);
+    }
+
+    #[test]
+    fn test_generate_remappings_update_drops_stale_source_suffix_flat() {
+        let dir = testdir!();
+        let contents = r#"[dependencies]
+lib1 = "^1.0.0"
+"#;
+        fs::write(dir.join("soldeer.toml"), contents).unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        write_file(
+            &paths.dependencies.join("lib1-1.0.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        // the new version has no source directory at all (flat layout)
+        write_file(
+            &paths.dependencies.join("lib1-1.2.0").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_lock(&paths, &[("lib1", "1.2.0")]);
+        let config = SoldeerConfig { remappings_infer_source_dir: true, ..Default::default() };
+        let existing_deps = vec![("lib1-1.0.0/", "dependencies/lib1-1.0.0/src/")];
+        let res = generate_remappings(&RemappingsAction::Update, &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0/=dependencies/lib1-1.2.0/"]);
+    }
+
+    #[test]
+    fn test_remappings_txt_regenerate_reinfers_source_suffix() {
+        let dir = testdir!();
+        let contents = r#"[dependencies]
+lib1 = "1.0.0"
+"#;
+        fs::write(dir.join("soldeer.toml"), contents).unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        write_file(
+            &paths.dependencies.join("lib1-1.0.0").join("src").join("Lib.sol"),
+            "pragma solidity ^0.8.0;",
+        );
+        write_lock(&paths, &[("lib1", "1.0.0")]);
+        fs::write(dir.join("remappings.txt"), "lib1/=dependencies/lib1-1.0.0/\n").unwrap();
+        let config = SoldeerConfig {
+            remappings_regenerate: true,
+            remappings_infer_source_dir: true,
+            ..Default::default()
+        };
+        let res = remappings_txt(&RemappingsAction::Update, &paths, &config);
+        assert!(res.is_ok(), "{res:?}");
+        let contents = fs::read_to_string(&paths.remappings).unwrap();
+        assert_eq!(contents, "lib1-1.0.0/=dependencies/lib1-1.0.0/src/\n");
+    }
+
+    #[test]
+    fn test_generate_remappings_remove_keeps_prerelease() {
+        let dir = testdir!();
+        fs::write(dir.join("soldeer.toml"), "[dependencies]\n").unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        fs::create_dir_all(paths.dependencies.join("lib1-1.0.0")).unwrap();
+        fs::create_dir_all(paths.dependencies.join("lib1-1.0.0-rc.1")).unwrap();
+        write_lock(&paths, &[("lib1", "1.0.0")]);
+        let config = SoldeerConfig::default();
+        let existing_deps = vec![
+            ("lib1-1.0.0/", "dependencies/lib1-1.0.0/"),
+            ("lib1-1.0.0-rc.1/", "dependencies/lib1-1.0.0-rc.1/"),
+        ];
+        let dep = HttpDependency::builder().name("lib1").version_req("1.0.0").build().into();
+        let res =
+            generate_remappings(&RemappingsAction::Remove(dep), &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0-rc.1/=dependencies/lib1-1.0.0-rc.1/"]);
     }
 
     #[test]

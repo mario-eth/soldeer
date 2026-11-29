@@ -256,6 +256,18 @@ pub struct SoldeerConfig {
     #[serde(default)]
     pub remappings_location: RemappingsLocation,
 
+    /// Whether to append the detected source directory (e.g. `src/`, `contracts/`) to newly
+    /// generated remappings, like `forge remappings` does.
+    ///
+    /// Defaults to `false`: generated remappings point at the dependency's install directory,
+    /// exactly as before. With this enabled, a newly generated remapping points at the
+    /// detected source directory instead. Existing remappings are never rewritten by the
+    /// inference: on update, an existing entry is kept verbatim, including a suffix removed
+    /// by hand. Regenerating the remappings discards the file and re-infers from the
+    /// current layout.
+    #[serde(default)]
+    pub remappings_infer_source_dir: bool,
+
     /// Whether to include dependencies from dependencies.
     ///
     /// For dependencies which use soldeer, the `soldeer install` command will be invoked.
@@ -274,6 +286,7 @@ impl Default for SoldeerConfig {
             remappings_version: true,
             remappings_prefix: String::new(),
             remappings_location: RemappingsLocation::default(),
+            remappings_infer_source_dir: false,
             recursive_deps: false,
         }
     }
@@ -1461,6 +1474,7 @@ remappings_regenerate = true
 remappings_version = false
 remappings_prefix = "@"
 remappings_location = "config"
+remappings_infer_source_dir = true
 recursive_deps = true
 "#;
         let expected = SoldeerConfig {
@@ -1469,6 +1483,7 @@ recursive_deps = true
             remappings_version: false,
             remappings_prefix: "@".to_string(),
             remappings_location: RemappingsLocation::Config,
+            remappings_infer_source_dir: true,
             recursive_deps: true,
         };
 

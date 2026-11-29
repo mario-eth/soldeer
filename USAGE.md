@@ -288,6 +288,10 @@ remappings_prefix = ""
 # ignored when `soldeer.toml` is used as config (uses `remappings.txt`)
 remappings_location = "txt"
 
+# whether to append the detected source directory (e.g. `src/`, `contracts/`) to newly
+# generated remappings, like `forge remappings` does (default: no suffix, as today)
+remappings_infer_source_dir = false
+
 # whether to install sub-dependencies or not. If true this will install the dependencies of dependencies recursively.
 recursive_deps = false
 ```
@@ -303,6 +307,14 @@ soldeer and the other manager.
 
 Remappings targeting dependencies installed without Soldeer are not modified or removed when using Soldeer commands,
 unless the `--regenerate-remappings` flag is specified or the `remappings_regenerate = true` option is set.
+
+With `remappings_infer_source_dir = true`, a newly generated remapping appends the source directory detected in the
+dependency (for example `src/` or `contracts/`), following the same detection as `forge remappings`. Remappings that
+already exist in the file are never rewritten by the inference: on update, an existing entry is kept verbatim,
+including a suffix you removed by hand. Regenerating the remappings discards the file and re-infers from the current
+layout. The only exception is a stale suffix: if an existing entry's suffix directory no longer exists in the newly
+installed version, the suffix is dropped and re-derived, so `foo-1.0.0/src/` does not become a broken
+`foo-1.1.0/src/`.
 
 ## Dependencies Maintenance
 

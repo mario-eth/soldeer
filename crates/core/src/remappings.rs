@@ -232,10 +232,17 @@ fn generate_remappings(
                 debug!(dep:% = remove_dep; "trying to remove dependency from remappings");
                 // only keep items not matching the dependency to remove
                 if let Ok(remove_og) = get_install_dir_relative(remove_dep, paths, &locked) {
+                    // compare the install directories component-wise: a string prefix
+                    // match would also drop another version's remapping (e.g. removing
+                    // `lib1-1.0.0` would drop `lib1-1.0.0-rc.1`'s remapping)
+                    let remove_install_dir = PathBuf::from(&remove_og);
+                    let n_components = install_dir_component_count(paths);
                     for (existing_remapped, existing_og) in existing_remappings {
                         // TODO: make the detection smarter, and match on any path where the version
                         // is semver-compatible too.
-                        if !existing_og.trim_end_matches('/').starts_with(&remove_og) {
+                        let existing_install_dir: PathBuf =
+                            PathBuf::from(existing_og).components().take(n_components).collect();
+                        if existing_install_dir != remove_install_dir {
                             new_remappings.push(format!("{existing_remapped}={existing_og}"));
                         } else {
                             debug!(dep:% = remove_dep; "found existing remapping corresponding to dependency to remove");
@@ -1298,6 +1305,26 @@ lib1 = "1.0.0"
         assert!(res.is_ok(), "{res:?}");
         let contents = fs::read_to_string(&paths.remappings).unwrap();
         assert_eq!(contents, "lib1-1.0.0/=dependencies/lib1-1.0.0/src/\n");
+    }
+
+    #[test]
+    fn test_generate_remappings_remove_keeps_prerelease() {
+        let dir = testdir!();
+        fs::write(dir.join("soldeer.toml"), "[dependencies]\n").unwrap();
+        let paths = Paths::from_root(&dir).unwrap();
+        fs::create_dir_all(paths.dependencies.join("lib1-1.0.0")).unwrap();
+        fs::create_dir_all(paths.dependencies.join("lib1-1.0.0-rc.1")).unwrap();
+        write_lock(&paths, &[("lib1", "1.0.0")]);
+        let config = SoldeerConfig::default();
+        let existing_deps = vec![
+            ("lib1-1.0.0/", "dependencies/lib1-1.0.0/"),
+            ("lib1-1.0.0-rc.1/", "dependencies/lib1-1.0.0-rc.1/"),
+        ];
+        let dep = HttpDependency::builder().name("lib1").version_req("1.0.0").build().into();
+        let res =
+            generate_remappings(&RemappingsAction::Remove(dep), &paths, &config, &existing_deps);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.unwrap(), vec!["lib1-1.0.0-rc.1/=dependencies/lib1-1.0.0-rc.1/"]);
     }
 
     #[test]

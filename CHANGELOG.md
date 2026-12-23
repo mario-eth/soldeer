@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `soldeer` - [0.12.2](https://github.com/mario-eth/soldeer/compare/v0.12.1...v0.12.2) - 2026-12-23
+
+### Fixed
+- *(cli)* exit with non-zero status when a command fails ([#419](https://github.com/mario-eth/soldeer/pull/419))
+
+### Other
+- *(deps)* update zip, serde_json, url and other locked crates ([#428](https://github.com/mario-eth/soldeer/pull/428))
+
+## `soldeer-core` - [0.12.2](https://github.com/mario-eth/soldeer/compare/soldeer-core-v0.12.1...soldeer-core-v0.12.2) - 2026-12-23
+
+### Fixed
+- accept abbreviated git revs in lock matching ([#410](https://github.com/mario-eth/soldeer/pull/410))
+
 ## `soldeer` - [0.12.1](https://github.com/mario-eth/soldeer/compare/v0.12.0...v0.12.1) - 2026-10-17
 
 ### Other

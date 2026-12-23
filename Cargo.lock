@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "soldeer"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "env_logger",
  "log",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "soldeer-commands"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "bon",
  "clap",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "soldeer-core"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "bon",
  "chrono",
